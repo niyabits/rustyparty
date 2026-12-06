@@ -11,7 +11,7 @@ cargo run -- --help
 ### Sending a Single File 
 
 
-### Architecture
+### Protocol
 Format of the request sent over the network socket:
 
 ```
