@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 // TODO: make the timeout configurable
@@ -70,8 +71,30 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
         .with_context(|| format!("Could not bind to {}", addr.to_string()))?;
 
     println!("🎉 Listening on {}", listener.local_addr()?);
-    let (mut stream, _addr) = listener.accept().await?;
 
+    let mut transfers = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted?;
+                println!("Connection from {peer}");
+                transfers.spawn(async move {
+                    receive_file(stream)
+                        .await
+                        .with_context(|| format!("transfer from {peer} failed"))
+                });
+            }
+            Some(done) = transfers.join_next() => match done {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("{e:#}"),
+                Err(e) => eprintln!("transfer task crashed: {e}"),
+            },
+        }
+    }
+}
+
+/// Receives one file over an accepted connection.
+async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
     // Create a buffer the size of the file's name.
     let file_name_size = idle(stream.read_u16(), "reading filename's size").await? as usize;
     let mut file_name = vec![0u8; file_name_size];
