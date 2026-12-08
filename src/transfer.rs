@@ -3,12 +3,13 @@ use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
-use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 // TODO: make the timeout configurable
 const IDLE_TIMEOUT_MILLIS: u64 = 10_000;
+const CHUNK_SIZE: usize = 64 * 1024;
 
 /*
  * Protocol Format:
@@ -55,25 +56,10 @@ pub async fn send(path: PathBuf, addr: SocketAddrV4) -> anyhow::Result<()> {
     let filesize = meta.len();
     idle(stream.write_u64(filesize), "writing file size").await?;
 
-    // Transfer the file in chunks, chunking the transfer allows us to timeout
-    // individual chunks
     let mut file = File::open(path).await?;
-
-    // Send the file's content
-    let mut chunk = vec![0u8; 64 * 1024];
-    let mut remaining = filesize;
-    while remaining > 0 {
-        let want = remaining.min(chunk.len() as u64) as usize;
-        let n = idle(file.read(&mut chunk[..want]), "reading file").await?;
-        anyhow::ensure!(
-            n > 0,
-            "connection closed after {} of {} bytes were transferred",
-            filesize - remaining,
-            filesize
-        );
-        idle(stream.write_all(&chunk[..n]), "sending file").await?;
-        remaining -= n as u64;
-    }
+    copy_exact(&mut file, &mut stream, filesize)
+        .await
+        .context("sending file")?;
 
     Ok(())
 }
@@ -117,35 +103,41 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
         .await
         .context("Could not create file")?;
 
-    // Transfer the file in chunks, chunking the transfer allows us to timeout
-    // individual chunks
-
     // Read the file size
     let filesize = idle(stream.read_u64(), "reading filesize").await?;
 
-    // Create a 64 KiB chunk
-    let mut chunk = vec![0u8; 64 * 1024];
-    let mut remaining = filesize;
-    while remaining > 0 {
-        let want = remaining.min(chunk.len() as u64) as usize;
-        let n = idle(stream.read(&mut chunk[..want]), "reading file").await?;
-        anyhow::ensure!(
-            n > 0,
-            "connection closed after {} of {} bytes were transferred",
-            filesize - remaining,
-            filesize
-        );
-
-        // Write the individual chunk to the file
-        file.write_all(&chunk[..n]).await?;
-        remaining -= n as u64;
-    }
+    copy_exact(&mut stream, &mut file, filesize)
+        .await
+        .context("receiving file")?;
 
     println!(
         "File transfer successful! 🎉 \n {} bytes transferred.",
         filesize
     );
 
+    Ok(())
+}
+
+/// Copies exactly `size` bytes from `src` to `dst` in chunks, applying the idle timeout to each read and write.
+async fn copy_exact<R, W>(src: &mut R, dst: &mut W, size: u64) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut chunk = vec![0u8; CHUNK_SIZE];
+    let mut remaining = size;
+    while remaining > 0 {
+        let want = remaining.min(CHUNK_SIZE as u64) as usize;
+        let n = idle(src.read(&mut chunk[..want]), "reading chunk").await?;
+        anyhow::ensure!(
+            n > 0,
+            "connection closed after {} of {} bytes",
+            size - remaining,
+            size
+        );
+        idle(dst.write_all(&chunk[..n]), "writing chunk").await?;
+        remaining -= n as u64;
+    }
     Ok(())
 }
 
