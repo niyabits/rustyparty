@@ -1,17 +1,20 @@
 use anyhow::Context;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 // TODO: make the timeout configurable
 const IDLE_TIMEOUT_MILLIS: u64 = 10_000;
 const CHUNK_SIZE: usize = 64 * 1024;
-
+// TODO: make configurable
+const MAX_CONCURRENT_RECVS: usize = 4;
 /*
  * Protocol Format:
  * The protocol sends the file name followed by the file.
@@ -72,13 +75,26 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
 
     println!("🎉 Listening on {}", listener.local_addr()?);
 
+    // Limit the numbers of concurrent recieves
+    let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_RECVS));
+
     let mut transfers = JoinSet::new();
+    let mut permit: Option<OwnedSemaphorePermit> = None;
+
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            semaphore = limit.clone().acquire_owned(), if permit.is_none() => {
+                permit = Some(semaphore?);
+            }
+            accepted = listener.accept(), if permit.is_some() => {
+                let permit = permit.take();
+
                 let (stream, peer) = accepted?;
                 println!("Connection from {peer}");
+
                 transfers.spawn(async move {
+                    // The permit is released when the transfer ends
+                    let _permit = permit;
                     receive_file(stream)
                         .await
                         .with_context(|| format!("transfer from {peer} failed"))
@@ -141,7 +157,8 @@ async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Copies exactly `size` bytes from `src` to `dst` in chunks, applying the idle timeout to each read and write.
+/// Copies exactly `size` bytes from `src` to `dst` in chunks, applying the idle
+/// timeout to each read and write.
 async fn copy_exact<R, W>(src: &mut R, dst: &mut W, size: u64) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -171,6 +188,6 @@ async fn idle<T>(
 ) -> anyhow::Result<T, anyhow::Error> {
     timeout(Duration::from_millis(IDLE_TIMEOUT_MILLIS), fut)
         .await
-        .context(format!("timedout: {message}"))?
-        .context(format!("failed: {message}"))
+        .context(format!("[timedout] {message}"))?
+        .context(format!("{message}"))
 }
