@@ -2,6 +2,7 @@ use anyhow::Context;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,14 +16,15 @@ const IDLE_TIMEOUT_MILLIS: u64 = 10_000;
 const CHUNK_SIZE: usize = 64 * 1024;
 // TODO: make configurable
 const MAX_CONCURRENT_RECVS: usize = 4;
+
 /*
  * Protocol Format:
  * The protocol sends the file name followed by the file.
  *
  *  [u16    filename_length ;   big-endian  ]
  *  [file   filename_bytes  ;   (UTF-8)     ]
- *  [u64    file_size   ;   big-endian  ]
- *  [file   bytes                       ]
+ *  [u64    file_size       ;   big-endian  ]
+ *  [file   bytes                           ]
  */
 
 pub async fn send(path: PathBuf, addr: SocketAddrV4) -> anyhow::Result<()> {
@@ -134,9 +136,84 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
             transfers.len()
         );
         transfers.shutdown().await;
+        anyhow::bail!(
+            "{} transfers aborted after the drain deadline",
+            transfers.len()
+        );
     }
 
     Ok(())
+}
+
+/// Global counter for generating temporary file names.
+/// A global static is used instead of an Arc<AtomicUsize> since a single
+/// process does not run multiple recievers.
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A `PartialFile` represents a file that has not been transferred yet.
+struct PartialFile {
+    temp: PathBuf,
+    final_path: PathBuf,
+    created: bool,
+    committed: bool,
+}
+
+impl PartialFile {
+    /// Create a new `PartialFile`
+    fn new(recv_path: PathBuf, file_name: &str) -> PartialFile {
+        let temp_file_name = PartialFile::temp_file_name(file_name);
+
+        PartialFile {
+            temp: recv_path.join(temp_file_name),
+            final_path: recv_path.join(file_name),
+            created: false,
+            committed: false,
+        }
+    }
+
+    /// Creates a temporary file name in the format:
+    /// .[file_name].[pid].[int].part
+    ///
+    /// - Starting '.' makes sure the partial file is hidden.
+    /// - The pid to make sure an interrupted recieve's partial file does not
+    /// create conflict for the next transfer.
+    /// - The int makes sure if two files are transferred with the same name
+    /// they both can progress independently.
+    /// - The name contains `.part` at the end to indicate the file is partial.
+    fn temp_file_name(file_name: &str) -> String {
+        // NOTE: In rare cases PIDs can collide, a better design will use UUIDs
+        let pid = std::process::id();
+
+        format!(
+            ".{file_name}.{}.{}.part",
+            pid,
+            // TODO: Review Ordering. Helpful resource: https://youtu.be/rMGWeSjctlY
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// `commit` renames the temporary file to the expected name.
+    ///
+    /// NOTE: Ensure the file is not open before calling commit() as DeleteFile
+    /// on Windows fail for open files.
+    ///
+    /// See: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deletefile
+    async fn commit(mut self) -> anyhow::Result<()> {
+        // NOTE: As an artefact of calling commit after the transfer is complete
+        // If two files with the same name are being transferred then the file
+        // to finish the transfer last will be the one written.
+        tokio::fs::rename(&self.temp, &self.final_path).await?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if self.created && !self.committed {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
 }
 
 /// Receives one file over an accepted connection.
@@ -159,25 +236,36 @@ async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
     // TODO: change to debug logs
     println!("recieved filename:\t{}", name);
 
-    // Create a new file
-    // TODO: give users the option to specify the folder
-    let file_path = "./recv/".to_string() + &name;
-
     // Read the file size
     let filesize = idle(stream.read_u64(), "reading filesize").await?;
+
+    // Create a new file
+    // TODO: give users the option to specify the folder
+    let recv_path = PathBuf::from("recv");
+
+    // Create a `ParialFile` before starting the trasnfer.
+    let mut partial_file = PartialFile::new(recv_path, name);
 
     // Create the `recv` folder if it does not exist
     tokio::fs::create_dir_all("recv").await?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(file_path)
+        .open(&partial_file.temp)
         .await
         .context("Could not create file")?;
+
+    partial_file.created = true;
 
     copy_exact(&mut stream, &mut file, filesize)
         .await
         .context("receiving file")?;
+
+    // Close the file to ensure the file can be deleted on Windows.
+    drop(file);
+
+    // Commit the file after it is done copying
+    partial_file.commit().await?;
 
     println!(
         "File transfer successful! 🎉 \n {} bytes transferred.",
