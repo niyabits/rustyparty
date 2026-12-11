@@ -100,6 +100,10 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
                         .with_context(|| format!("transfer from {peer} failed"))
                 });
             }
+            sigint = tokio::signal::ctrl_c() => {
+                sigint?;
+                break;
+            }
             Some(done) = transfers.join_next() => match done {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => eprintln!("{e:#}"),
@@ -107,6 +111,32 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
             },
         }
     }
+
+    // Stop accepting new connections.
+    drop(listener);
+
+    let drain = async {
+        while let Some(transfer) = transfers.join_next().await {
+            match transfer {
+                Ok(res) => match res {
+                    Ok(_) => (),
+                    Err(e) => eprintln!("Transfer failed: {e:#}"),
+                },
+                Err(e) => eprintln!("[Unexpected Error] Task did not finish: {e}"),
+            }
+        }
+    };
+
+    // Shutdown transfers if they're taking more than 30 seconds after CTRL+C.
+    if timeout(Duration::from_secs(30), drain).await.is_err() {
+        eprintln!(
+            "{:#} transfers timedout and didn't complete",
+            transfers.len()
+        );
+        transfers.shutdown().await;
+    }
+
+    Ok(())
 }
 
 /// Receives one file over an accepted connection.
@@ -133,6 +163,9 @@ async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
     // TODO: give users the option to specify the folder
     let file_path = "./recv/".to_string() + &name;
 
+    // Read the file size
+    let filesize = idle(stream.read_u64(), "reading filesize").await?;
+
     // Create the `recv` folder if it does not exist
     tokio::fs::create_dir_all("recv").await?;
     let mut file = OpenOptions::new()
@@ -141,9 +174,6 @@ async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
         .open(file_path)
         .await
         .context("Could not create file")?;
-
-    // Read the file size
-    let filesize = idle(stream.read_u64(), "reading filesize").await?;
 
     copy_exact(&mut stream, &mut file, filesize)
         .await
@@ -157,8 +187,7 @@ async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Copies exactly `size` bytes from `src` to `dst` in chunks, applying the idle
-/// timeout to each read and write.
+/// Copies exactly `size` bytes from `src` to `dst` in chunks
 async fn copy_exact<R, W>(src: &mut R, dst: &mut W, size: u64) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
