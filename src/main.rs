@@ -40,7 +40,12 @@ async fn main() -> anyhow::Result<()> {
         transfer::send(path, addr).await?;
     } else if cli.recv {
         let addr = cli.addr.unwrap_or(DEFAULT_RECV_ADDR);
-        transfer::recv(addr).await?;
+
+        // Create a new file
+        // TODO: give users the option to specify the folder
+        let recv_path = PathBuf::from("recv");
+
+        transfer::recv(addr, recv_path).await?;
     }
 
     Ok(())

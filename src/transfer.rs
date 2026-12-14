@@ -79,7 +79,19 @@ pub async fn send(path: PathBuf, addr: SocketAddrV4) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
+pub async fn recv(addr: SocketAddrV4, recv_path: PathBuf) -> anyhow::Result<()> {
+    recv_with(addr, recv_path, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// `recv_with` accepts a `shutdown` future which determines when the receive loop
+/// stops.
+pub async fn recv_with<F>(addr: SocketAddrV4, recv_path: PathBuf, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("Could not bind to {}", addr.to_string()))?;
@@ -95,8 +107,11 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
     // The receiver supports multiple simultaneous transfers
     let mp = MultiProgress::new();
 
+    tokio::pin!(shutdown);
+
     loop {
         tokio::select! {
+            _ = &mut shutdown => break,
             semaphore = limit.clone().acquire_owned(), if permit.is_none() => {
                 permit = Some(semaphore?);
             }
@@ -107,17 +122,14 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
                 let (stream, peer) = accepted?;
                 let _ = mp.println(format!("\nConnection from {}", peer.blue()));
 
+                let dir = recv_path.clone();
                 transfers.spawn(async move {
                     // The permit is released when the transfer ends
                     let _permit = permit;
-                    receive_file(stream, mp)
+                    receive_file(stream, dir, mp)
                         .await
                         .with_context(|| format!("transfer from {peer} failed"))
                 });
-            }
-            sigint = tokio::signal::ctrl_c() => {
-                sigint?;
-                break;
             }
             Some(done) = transfers.join_next() => match done {
                 Ok(Ok(())) => {
@@ -178,7 +190,7 @@ struct PartialFile {
 
 impl PartialFile {
     /// Create a new `PartialFile`
-    fn new(recv_path: PathBuf, file_name: &str, progress_bar: ProgressBar) -> PartialFile {
+    fn new(recv_path: &Path, file_name: &str, progress_bar: ProgressBar) -> PartialFile {
         let temp_file_name = PartialFile::temp_file_name(file_name);
 
         PartialFile {
@@ -245,7 +257,11 @@ impl Drop for PartialFile {
 }
 
 /// Receives one file over an accepted connection.
-async fn receive_file(mut stream: TcpStream, mp: MultiProgress) -> anyhow::Result<()> {
+async fn receive_file(
+    mut stream: TcpStream,
+    recv_path: PathBuf,
+    mp: MultiProgress,
+) -> anyhow::Result<()> {
     // Create a buffer the size of the file's name.
     let file_name_size = idle(stream.read_u16(), "reading filename's size").await? as usize;
     let mut file_name = vec![0u8; file_name_size];
@@ -266,10 +282,6 @@ async fn receive_file(mut stream: TcpStream, mp: MultiProgress) -> anyhow::Resul
     // Read the file size
     let filesize = idle(stream.read_u64(), "reading filesize").await?;
 
-    // Create a new file
-    // TODO: give users the option to specify the folder
-    let recv_path = PathBuf::from("recv");
-
     // Create a new progress bar and add it to MultiProgress
     let pb = mp.add(ProgressBar::new(filesize));
     pb.set_style(bar_style());
@@ -277,10 +289,10 @@ async fn receive_file(mut stream: TcpStream, mp: MultiProgress) -> anyhow::Resul
     pb.enable_steady_tick(Duration::from_millis(100));
 
     // Create a `ParialFile` before starting the trasnfer.
-    let mut partial_file = PartialFile::new(recv_path, name, pb.clone());
+    let mut partial_file = PartialFile::new(&recv_path, name, pb.clone());
 
     // Create the `recv` folder if it does not exist
-    tokio::fs::create_dir_all("recv").await?;
+    tokio::fs::create_dir_all(&recv_path).await?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
