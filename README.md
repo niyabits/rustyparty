@@ -53,3 +53,5 @@ Format of the request sent over the network socket:
 
 The format uses length-prefixing and sends the name of the file followed by the files' bytes.
 
+## Demo
+https://github.com/user-attachments/assets/672dbb93-5a55-4641-948b-2992cb2b9d24
