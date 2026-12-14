@@ -1,4 +1,7 @@
 use anyhow::Context;
+use bytesize::ByteSize;
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use owo_colors::OwoColorize;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -48,24 +51,30 @@ pub async fn send(path: PathBuf, addr: SocketAddrV4) -> anyhow::Result<()> {
         .file_name()
         .with_context(|| format!("file name not specified in the path {}", filepath))?
         .to_str()
-        .context("file name is not valid unicode")?
-        .as_bytes();
+        .context("file name is not valid unicode")?;
 
     let file_name_u16 =
         u16::try_from(file_name.len()).context("Filename is too big. (max 65535 bytes)")?;
 
     // Send the filename
     idle(stream.write_u16(file_name_u16), "writing filename's size").await?;
-    idle(stream.write_all(file_name), "writing filename").await?;
+    idle(stream.write_all(file_name.as_bytes()), "writing filename").await?;
 
     // Send the filesize
     let filesize = meta.len();
     idle(stream.write_u64(filesize), "writing file size").await?;
 
-    let mut file = File::open(path).await?;
-    copy_exact(&mut file, &mut stream, filesize)
-        .await
-        .context("sending file")?;
+    let mut file = File::open(&path).await?;
+
+    // Create a Progress bar
+    let pb = file_bar(&file_name, filesize);
+
+    if let Err(e) = copy_exact(&mut file, &mut stream, filesize, pb.clone()).await {
+        pb.abandon_with_message("send failed");
+        return Err(e).context("send failed");
+    }
+
+    pb.finish_with_message("sent");
 
     Ok(())
 }
@@ -75,13 +84,16 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("Could not bind to {}", addr.to_string()))?;
 
-    println!("🎉 Listening on {}", listener.local_addr()?);
+    println!("Listening on {}", listener.local_addr()?.green());
 
-    // Limit the numbers of concurrent recieves
+    // Limit the numbers of concurrent receives
     let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_RECVS));
 
     let mut transfers = JoinSet::new();
     let mut permit: Option<OwnedSemaphorePermit> = None;
+
+    // The receiver supports multiple simultaneous transfers
+    let mp = MultiProgress::new();
 
     loop {
         tokio::select! {
@@ -90,14 +102,15 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
             }
             accepted = listener.accept(), if permit.is_some() => {
                 let permit = permit.take();
+                let mp = mp.clone();
 
                 let (stream, peer) = accepted?;
-                println!("Connection from {peer}");
+                let _ = mp.println(format!("\nConnection from {}", peer.blue()));
 
                 transfers.spawn(async move {
                     // The permit is released when the transfer ends
                     let _permit = permit;
-                    receive_file(stream)
+                    receive_file(stream, mp)
                         .await
                         .with_context(|| format!("transfer from {peer} failed"))
                 });
@@ -107,9 +120,11 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
                 break;
             }
             Some(done) = transfers.join_next() => match done {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("{e:#}"),
-                Err(e) => eprintln!("transfer task crashed: {e}"),
+                Ok(Ok(())) => {
+                    mp.clear().unwrap();
+                }
+                Ok(Err(e)) => mp.suspend(|| eprintln!("{e:#}")) ,
+                Err(e) => mp.suspend(|| eprintln!("transfer task crashed: {e}")),
             },
         }
     }
@@ -122,19 +137,21 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
             match transfer {
                 Ok(res) => match res {
                     Ok(_) => (),
-                    Err(e) => eprintln!("Transfer failed: {e:#}"),
+                    Err(e) => mp.suspend(|| eprintln!("Transfer failed: {e:#}")),
                 },
-                Err(e) => eprintln!("[Unexpected Error] Task did not finish: {e}"),
+                Err(e) => mp.suspend(|| eprintln!("[Unexpected Error] Task did not finish: {e}")),
             }
         }
     };
 
     // Shutdown transfers if they're taking more than 30 seconds after CTRL+C.
     if timeout(Duration::from_secs(30), drain).await.is_err() {
-        eprintln!(
-            "{:#} transfers timedout and didn't complete",
-            transfers.len()
-        );
+        mp.suspend(|| {
+            eprintln!(
+                "{:#} transfers timedout and didn't complete",
+                transfers.len()
+            )
+        });
         transfers.shutdown().await;
         anyhow::bail!(
             "{} transfers aborted after the drain deadline",
@@ -147,25 +164,27 @@ pub async fn recv(addr: SocketAddrV4) -> anyhow::Result<()> {
 
 /// Global counter for generating temporary file names.
 /// A global static is used instead of an Arc<AtomicUsize> since a single
-/// process does not run multiple recievers.
+/// process does not run multiple receivers.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// A `PartialFile` represents a file that has not been transferred yet.
 struct PartialFile {
     temp: PathBuf,
     final_path: PathBuf,
+    progress_bar: ProgressBar,
     created: bool,
     committed: bool,
 }
 
 impl PartialFile {
     /// Create a new `PartialFile`
-    fn new(recv_path: PathBuf, file_name: &str) -> PartialFile {
+    fn new(recv_path: PathBuf, file_name: &str, progress_bar: ProgressBar) -> PartialFile {
         let temp_file_name = PartialFile::temp_file_name(file_name);
 
         PartialFile {
             temp: recv_path.join(temp_file_name),
             final_path: recv_path.join(file_name),
+            progress_bar: progress_bar,
             created: false,
             committed: false,
         }
@@ -175,7 +194,7 @@ impl PartialFile {
     /// .[file_name].[pid].[int].part
     ///
     /// - Starting '.' makes sure the partial file is hidden.
-    /// - The pid to make sure an interrupted recieve's partial file does not
+    /// - The pid to make sure an interrupted receive's partial file does not
     /// create conflict for the next transfer.
     /// - The int makes sure if two files are transferred with the same name
     /// they both can progress independently.
@@ -210,14 +229,23 @@ impl PartialFile {
 
 impl Drop for PartialFile {
     fn drop(&mut self) {
-        if self.created && !self.committed {
+        if self.committed {
+            return;
+        }
+
+        self.progress_bar.abandon_with_message(format!(
+            "File transferring failed: {}",
+            self.final_path.to_str().unwrap_or("[unknown file path]")
+        ));
+
+        if self.created {
             let _ = std::fs::remove_file(&self.temp);
         }
     }
 }
 
 /// Receives one file over an accepted connection.
-async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
+async fn receive_file(mut stream: TcpStream, mp: MultiProgress) -> anyhow::Result<()> {
     // Create a buffer the size of the file's name.
     let file_name_size = idle(stream.read_u16(), "reading filename's size").await? as usize;
     let mut file_name = vec![0u8; file_name_size];
@@ -233,8 +261,7 @@ async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
         .to_str()
         .context("File path was invalid unicode")?;
 
-    // TODO: change to debug logs
-    println!("recieved filename:\t{}", name);
+    let _ = mp.println(format!("Receiving file: {}\n", name.blue()));
 
     // Read the file size
     let filesize = idle(stream.read_u64(), "reading filesize").await?;
@@ -243,8 +270,14 @@ async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
     // TODO: give users the option to specify the folder
     let recv_path = PathBuf::from("recv");
 
+    // Create a new progress bar and add it to MultiProgress
+    let pb = mp.add(ProgressBar::new(filesize));
+    pb.set_style(bar_style());
+    pb.set_message(name.to_string());
+    pb.enable_steady_tick(Duration::from_millis(100));
+
     // Create a `ParialFile` before starting the trasnfer.
-    let mut partial_file = PartialFile::new(recv_path, name);
+    let mut partial_file = PartialFile::new(recv_path, name, pb.clone());
 
     // Create the `recv` folder if it does not exist
     tokio::fs::create_dir_all("recv").await?;
@@ -257,7 +290,7 @@ async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
 
     partial_file.created = true;
 
-    copy_exact(&mut stream, &mut file, filesize)
+    copy_exact(&mut stream, &mut file, filesize, pb.clone())
         .await
         .context("receiving file")?;
 
@@ -267,16 +300,25 @@ async fn receive_file(mut stream: TcpStream) -> anyhow::Result<()> {
     // Commit the file after it is done copying
     partial_file.commit().await?;
 
-    println!(
-        "File transfer successful! 🎉 \n {} bytes transferred.",
-        filesize
-    );
+    pb.finish_and_clear();
+
+    let bytes_transferred = ByteSize(filesize);
+    pb.println(format!(
+        "\nSuccessfully received {}\nReceived {} bytes.",
+        name.blue(),
+        bytes_transferred.display().iec().green(),
+    ));
 
     Ok(())
 }
 
 /// Copies exactly `size` bytes from `src` to `dst` in chunks
-async fn copy_exact<R, W>(src: &mut R, dst: &mut W, size: u64) -> anyhow::Result<()>
+async fn copy_exact<R, W, P: Progress>(
+    src: &mut R,
+    dst: &mut W,
+    size: u64,
+    progress: P,
+) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -293,9 +335,42 @@ where
             size
         );
         idle(dst.write_all(&chunk[..n]), "writing chunk").await?;
+        progress.advance(n as u64);
         remaining -= n as u64;
     }
     Ok(())
+}
+
+// The trait helps isolate the progress logic from the `copy_exact` logic.
+pub trait Progress: Send + Sync {
+    fn advance(&self, n: u64);
+}
+
+impl Progress for indicatif::ProgressBar {
+    fn advance(&self, n: u64) {
+        self.inc(n);
+    }
+}
+
+fn bar_style() -> ProgressStyle {
+    ProgressStyle::with_template(
+        "{spinner:.blue} {msg:24} [{bar:30}] {bytes}/{total_bytes} \
+             {bytes_per_sec} eta {eta}",
+    )
+    .unwrap()
+    .progress_chars("=> ")
+}
+
+fn file_bar(name: &str, total: u64) -> ProgressBar {
+    let pb = ProgressBar::new(total);
+    pb.set_style(bar_style());
+    pb.set_message(name.to_string());
+    pb
+}
+
+// For tests
+impl Progress for () {
+    fn advance(&self, _n: u64) {}
 }
 
 /// `idle` wraps a future in a timeout and handles the timeout's and future's error
