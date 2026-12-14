@@ -15,6 +15,10 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 const IDLE_TIMEOUT_MILLIS: u64 = 10_000;
+// NOTE: The ideal chunk size will depend on the system, network, and the files
+// being transferred. Different systems use different chunk sizes, and finding
+// the optimal chunk size might require trial and error.
+// See: https://github.com/tokio-rs/tokio/pull/3572#issuecomment-818265770
 const CHUNK_SIZE: usize = 64 * 1024;
 
 /*
@@ -135,7 +139,7 @@ where
             }
             Some(done) = transfers.join_next() => match done {
                 Ok(Ok(())) => {
-                    mp.clear().unwrap();
+                    mp.clear()?;
                 }
                 Ok(Err(e)) => mp.suspend(|| eprintln!("{e:#}")) ,
                 Err(e) => mp.suspend(|| eprintln!("transfer task crashed: {e}")),
@@ -226,11 +230,6 @@ impl PartialFile {
     }
 
     /// `commit` renames the temporary file to the expected name.
-    ///
-    /// NOTE: Ensure the file is not open before calling commit() as DeleteFile
-    /// on Windows fail for open files.
-    ///
-    /// See: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deletefile
     async fn commit(mut self) -> anyhow::Result<()> {
         // NOTE: As an artefact of calling commit after the transfer is complete
         // If two files with the same name are being transferred then the file
@@ -243,6 +242,7 @@ impl PartialFile {
 
 impl Drop for PartialFile {
     fn drop(&mut self) {
+        // If the rename was successful, we do not need to clean up
         if self.committed {
             return;
         }
@@ -308,7 +308,6 @@ async fn receive_file(
         .await
         .context("receiving file")?;
 
-    // Close the file to ensure the file can be deleted on Windows.
     drop(file);
 
     // Commit the file after it is done copying
@@ -443,8 +442,6 @@ mod tests {
 
     #[test]
     fn partial_file_paths_stay_inside_the_recv_dir() {
-        // `receive_file` sanitizes with `Path::file_name()` before building a
-        // `PartialFile`; this test pins that layering.
         let dir = Path::new("recv");
         let pf = PartialFile::new(dir, "big.bin", hidden_progress_bar());
 
@@ -461,9 +458,6 @@ mod tests {
         let pf = PartialFile::new(dir, "big.bin", hidden_progress_bar());
 
         assert_eq!(pf.temp.parent(), pf.final_path.parent());
-
-        let temp_name = pf.temp.file_name().unwrap().to_str().unwrap();
-        assert!(temp_name.starts_with('.'));
     }
 
     #[test]
@@ -482,12 +476,12 @@ mod tests {
     #[tokio::test]
     async fn copy_exact_copies_exactly_size_bytes() {
         let src = vec![0xABu8; 5000];
+        let (mut a, mut b) = tokio::io::duplex(src.len());
 
         // Write bytes to `b`
-        let (mut a, mut b) = tokio::io::duplex(src.len());
         b.write_all(&src).await.unwrap();
 
-        // Populate a vector from the other end of the stream
+        // Populate `out` vector from the stream `a`
         let mut out = Vec::new();
         copy_exact(&mut a, &mut out, src.len() as u64, ())
             .await

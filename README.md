@@ -1,17 +1,41 @@
-# Rusty Party 🦀
+# Rusty Party
 
 Rusty Party is a CLI tool to send files across networks.
 
+A receiver can receive files from multiple addresses. The default folder in which the files are received is `recv/` in the directory the program is called from.
+The default receiving folder can be changed using the `--recv-folder-path` flag.
+
+Each sender opens a new TCP Connection. By default, 4 concurrent TCP connections are allowed at a time. The limit is easily changeable by using the `--max-concurrent-recvs` flag.
+
+The tool creates hidden partial files during the transfer to ensure that interruptions do not leave behind incomplete files with the intended name.
+In the case that two receivers send multiple files with the same name, the file that is last to finish receiving overwrites the existing files.
+
+Each operation has a 10 second timeout. The files are transferred in 64 KiB chunks,
+and each chunk follows a 10 second timeout. The program can be interrupted using `ctrl+c`. On interruption, the program tries to finish the transfer in 30 seconds, after 30 seconds the transfers are shutdown.
+
+The file transfer progress is indicated by progress bars.
+
+For the receives, The progress bars disappear after a file has been received and is replaced by success message.
+
+For the sends, the progress bar is persisted. The tool does not do acks and hence it is not possible to know if a send has succeeded, although the bytes written to the network are showed by the progress bar.
+
 ## Usage
+Start receiving files:
+```bash
+rustyparty --recv
 ```
-cargo run -- --help
+
+Send files:
+```bash
+rustyparty --send <FILENAME>
 ```
 
-## Example
-### Sending a Single File 
+To view other options:
+```bash
+rustyparty --help
+```
 
-
-### Protocol
+## Protocol
 Format of the request sent over the network socket:
 
 ```
@@ -21,5 +45,5 @@ Format of the request sent over the network socket:
 [file bytes...]
 ```
 
-The format uses length-prefixing and sends the name of the file followed by the files bytes.
+The format uses length-prefixing and sends the name of the file followed by the files' bytes.
 

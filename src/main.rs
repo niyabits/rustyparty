@@ -24,7 +24,7 @@ struct Cli {
 
     /// The folder in which the files are received
     #[arg(long, value_name = "RECEIVE FOLDER")]
-    receive_folder_path: Option<PathBuf>,
+    recv_folder_path: Option<PathBuf>,
 
     /// Recieve a file
     #[arg(long)]
@@ -52,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
         let max_recvs = cli.max_concurrent_recvs.unwrap_or(MAX_CONCURRENT_RECVS);
 
         // Create a new file
-        let recv_path = cli.receive_folder_path.unwrap_or(PathBuf::from("recv"));
+        let recv_path = cli.recv_folder_path.unwrap_or(PathBuf::from("recv"));
         transfer::recv(addr, recv_path, max_recvs).await?;
     }
 

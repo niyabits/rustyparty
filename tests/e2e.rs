@@ -22,6 +22,7 @@ async fn send_then_recv_roundtrip() {
     };
     drop(l);
 
+    // channel for closing the receive loop.
     let (tx, rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(recv_with(addr, recv_dir.clone(), 4, async move {
         let _ = rx.await;
