@@ -14,11 +14,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-// TODO: make the timeout configurable
 const IDLE_TIMEOUT_MILLIS: u64 = 10_000;
 const CHUNK_SIZE: usize = 64 * 1024;
-// TODO: make configurable
-const MAX_CONCURRENT_RECVS: usize = 4;
 
 /*
  * Protocol Format:
@@ -79,8 +76,8 @@ pub async fn send(path: PathBuf, addr: SocketAddrV4) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn recv(addr: SocketAddrV4, recv_path: PathBuf) -> anyhow::Result<()> {
-    recv_with(addr, recv_path, async {
+pub async fn recv(addr: SocketAddrV4, recv_path: PathBuf, max_recvs: usize) -> anyhow::Result<()> {
+    recv_with(addr, recv_path, max_recvs, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await
@@ -88,7 +85,12 @@ pub async fn recv(addr: SocketAddrV4, recv_path: PathBuf) -> anyhow::Result<()> 
 
 /// `recv_with` accepts a `shutdown` future which determines when the receive loop
 /// stops.
-pub async fn recv_with<F>(addr: SocketAddrV4, recv_path: PathBuf, shutdown: F) -> anyhow::Result<()>
+pub async fn recv_with<F>(
+    addr: SocketAddrV4,
+    recv_path: PathBuf,
+    max_recvs: usize,
+    shutdown: F,
+) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send,
 {
@@ -99,7 +101,7 @@ where
     println!("Listening on {}", listener.local_addr()?.green());
 
     // Limit the numbers of concurrent receives
-    let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_RECVS));
+    let limit = Arc::new(Semaphore::new(max_recvs));
 
     let mut transfers = JoinSet::new();
     let mut permit: Option<OwnedSemaphorePermit> = None;
@@ -394,4 +396,143 @@ async fn idle<T>(
         .await
         .context(format!("[timedout] {message}"))?
         .context(format!("{message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hidden_progress_bar() -> ProgressBar {
+        let pb = ProgressBar::hidden();
+        pb.set_style(bar_style());
+        pb
+    }
+
+    #[test]
+    fn temp_file_name_is_hidden_and_marked_part() {
+        let name = PartialFile::temp_file_name("big.bin");
+
+        assert!(name.starts_with('.'), "{name} should be hidden");
+        assert!(name.ends_with(".part"), "{name} should be marked partial");
+        assert!(name.contains("big.bin"));
+    }
+
+    #[test]
+    fn temp_file_name_carries_the_pid() {
+        let name = PartialFile::temp_file_name("big.bin");
+
+        assert!(name.contains(&std::process::id().to_string()));
+    }
+
+    #[test]
+    fn temp_file_name_is_unique_per_transfer() {
+        // Two files sent simultaneous with the same name should have different
+        // temporary names.
+        let a = PartialFile::temp_file_name("test.bin");
+        let b = PartialFile::temp_file_name("test.bin");
+
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn temp_file_name_never_equals_the_final_name() {
+        for name in ["test.bin", ".hidden", "a b.txt"] {
+            assert_ne!(PartialFile::temp_file_name(name), name);
+        }
+    }
+
+    #[test]
+    fn partial_file_paths_stay_inside_the_recv_dir() {
+        // `receive_file` sanitizes with `Path::file_name()` before building a
+        // `PartialFile`; this test pins that layering.
+        let dir = Path::new("recv");
+        let pf = PartialFile::new(dir, "big.bin", hidden_progress_bar());
+
+        assert_eq!(pf.final_path, dir.join("big.bin"));
+        assert!(pf.temp.starts_with(dir));
+        assert_eq!(pf.temp.parent(), Some(dir));
+        assert!(!pf.created);
+        assert!(!pf.committed);
+    }
+
+    #[test]
+    fn partial_file_temp_sits_next_to_the_final_path() {
+        let dir = Path::new("recv");
+        let pf = PartialFile::new(dir, "big.bin", hidden_progress_bar());
+
+        assert_eq!(pf.temp.parent(), pf.final_path.parent());
+
+        let temp_name = pf.temp.file_name().unwrap().to_str().unwrap();
+        assert!(temp_name.starts_with('.'));
+    }
+
+    #[test]
+    fn path_traversal_is_reduced_to_a_file_name() {
+        assert_eq!(Path::new("../../etc/foo").file_name().unwrap(), "foo");
+        assert_eq!(
+            Path::new("/tmp/x/test.bin").file_name().unwrap(),
+            "test.bin"
+        );
+        assert_eq!(
+            Path::new("nested/../../test.bin").file_name().unwrap(),
+            "test.bin"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_exact_copies_exactly_size_bytes() {
+        let src = vec![0xABu8; 5000];
+
+        // Write bytes to `b`
+        let (mut a, mut b) = tokio::io::duplex(src.len());
+        b.write_all(&src).await.unwrap();
+
+        // Populate a vector from the other end of the stream
+        let mut out = Vec::new();
+        copy_exact(&mut a, &mut out, src.len() as u64, ())
+            .await
+            .unwrap();
+
+        assert_eq!(out, src);
+    }
+
+    #[tokio::test]
+    async fn copy_exact_off_by_one_chunk_size() {
+        let transfer_size = CHUNK_SIZE + 1;
+        let src = vec![0xCDu8; transfer_size];
+
+        // Keep the duplex buffer intentionally small for streaming.
+        let (mut a, mut b) = tokio::io::duplex(4 * 1024);
+
+        let writer = tokio::spawn(async move {
+            b.write_all(&src).await.unwrap();
+        });
+
+        let mut out = Vec::new();
+        copy_exact(&mut a, &mut out, transfer_size as u64, ())
+            .await
+            .unwrap();
+        writer.await.unwrap();
+
+        assert_eq!(out.len(), transfer_size);
+        assert!(out.iter().all(|&x| x == 0xCD))
+    }
+
+    #[tokio::test]
+    async fn copy_exact_reports_early_eof() {
+        let (mut a, mut b) = tokio::io::duplex(1024);
+
+        b.write_all(b"test").await.unwrap();
+        // drop `b` to stop streaming early
+        drop(b);
+
+        let mut out = Vec::new();
+        let err = copy_exact(&mut a, &mut out, 100, ()).await.unwrap_err();
+
+        assert_eq!(out, b"test", "partial data should still reach dst");
+        assert!(
+            format!("{err:#}").contains("connection closed after 4 of 100 bytes"),
+            "unexpected error: {err:#}"
+        );
+    }
 }
