@@ -17,7 +17,7 @@ use tokio::time::timeout;
 const IDLE_TIMEOUT_MILLIS: u64 = 10_000;
 // NOTE: The ideal chunk size will depend on the system, network, and the files
 // being transferred. Different systems use different chunk sizes, and finding
-// the optimal chunk size might require trial and error.
+// the optimal chunk size might require benchmarking.
 // See: https://github.com/tokio-rs/tokio/pull/3572#issuecomment-818265770
 const CHUNK_SIZE: usize = 64 * 1024;
 
@@ -224,7 +224,6 @@ impl PartialFile {
         format!(
             ".{file_name}.{}.{}.part",
             pid,
-            // TODO: Review Ordering. Helpful resource: https://youtu.be/rMGWeSjctlY
             NEXT.fetch_add(1, Ordering::Relaxed)
         )
     }
