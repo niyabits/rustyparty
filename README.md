@@ -4,7 +4,7 @@ Rusty Party is a CLI tool to send files across networks.
 
 A receiver can receive files from multiple addresses. 
 The default folder in which the files are received is `recv/` in the current working directory. 
-The default receiving folder can be changed using the `--recv-folder-path` flag. 
+The default receiving folder can be changed using the `--recv-folder` flag. 
 If the folder is not present it will be created. 
 
 Each sender opens a new TCP Connection. By default, 4 concurrent TCP connections are allowed at a time. 
