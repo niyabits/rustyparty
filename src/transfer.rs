@@ -46,7 +46,13 @@ pub async fn send(path: PathBuf, addr: SocketAddrV4) -> anyhow::Result<()> {
     )
     .await?;
 
-    println!("Sending {} ({} bytes) to {}...", filepath, meta.len(), addr);
+    let bytes_transferred = ByteSize(meta.len());
+    println!(
+        "Sending {} ({}) to {}.\n",
+        filepath.blue(),
+        bytes_transferred.display().iec().green(),
+        addr.blue()
+    );
 
     let file_name = path
         .file_name()
@@ -75,7 +81,7 @@ pub async fn send(path: PathBuf, addr: SocketAddrV4) -> anyhow::Result<()> {
         return Err(e).context("send failed");
     }
 
-    pb.finish_with_message("sent");
+    pb.finish_with_message(format!("Sent {}", file_name));
 
     Ok(())
 }

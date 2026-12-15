@@ -54,7 +54,6 @@ async fn main() -> anyhow::Result<()> {
             anyhow::bail!("Maximum receives cannot be less than 1.")
         }
 
-        // Create a new file
         let recv_path = cli.recv_folder.unwrap_or(PathBuf::from("recv"));
         transfer::recv(addr, recv_path, max_recvs).await?;
     }
