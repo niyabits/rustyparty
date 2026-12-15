@@ -164,16 +164,17 @@ where
 
     // Shutdown transfers if they're taking more than 30 seconds after CTRL+C.
     if timeout(Duration::from_secs(30), drain).await.is_err() {
+        let aborted_transfers = transfers.len();
         mp.suspend(|| {
             eprintln!(
                 "{:#} transfers timedout and didn't complete",
-                transfers.len()
+                aborted_transfers
             )
         });
         transfers.shutdown().await;
         anyhow::bail!(
             "{} transfers aborted after the drain deadline",
-            transfers.len()
+            aborted_transfers
         );
     }
 
