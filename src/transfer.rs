@@ -290,7 +290,7 @@ async fn receive_file(
     pb.set_message(name.to_string());
     pb.enable_steady_tick(Duration::from_millis(100));
 
-    // Create a `ParialFile` before starting the trasnfer.
+    // Create a `ParialFile` before starting the transfer.
     let mut partial_file = PartialFile::new(&recv_path, name, pb.clone());
 
     // Create the `recv` folder if it does not exist
