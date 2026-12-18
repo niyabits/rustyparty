@@ -350,8 +350,8 @@ where
         anyhow::ensure!(
             n > 0,
             "connection closed after {} of {} bytes",
-            size - remaining,
-            size
+            ByteSize(size - remaining).display().iec().green(),
+            ByteSize(size).display().iec().green()
         );
         idle(dst.write_all(&chunk[..n]), "writing chunk").await?;
         progress.advance(n as u64);
