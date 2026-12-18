@@ -31,7 +31,7 @@ struct Cli {
     recv_folder: Option<PathBuf>,
 
     /// Address to connect to (--send) or listen on (--recv).
-    /// Defaults to 127.0.0.1:9000
+    /// Defaults to 0.0.0.0:9000
     #[arg(long, value_name = "IP:PORT")]
     addr: Option<SocketAddrV4>,
 
